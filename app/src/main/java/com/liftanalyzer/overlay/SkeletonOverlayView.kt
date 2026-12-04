@@ -104,6 +104,37 @@ class SkeletonOverlayView @JvmOverloads constructor(
 
     fun clear() { frameData = null; barHistory = emptyList(); invalidate() }
 
+    /**
+     * Tell the overlay the pixel size of the video frame being shown underneath it.
+     * The video is letterboxed (fit-center) inside this view, so landmark coordinates
+     * (normalised 0..1 of the *video frame*) must be mapped into that inner rectangle,
+     * not stretched across the whole view.
+     */
+    fun setVideoSize(videoW: Int, videoH: Int) {
+        if (videoW <= 0 || videoH <= 0) return
+        if (videoW == this.videoW && videoH == this.videoH) return
+        this.videoW = videoW; this.videoH = videoH
+        invalidate()
+    }
+
+    private var videoW = 0
+    private var videoH = 0
+
+    /** The area of this view actually covered by the video (same maths as ImageView.ScaleType.FIT_CENTER). */
+    private fun videoRect(): RectF {
+        if (videoW <= 0 || videoH <= 0 || width == 0 || height == 0)
+            return RectF(0f, 0f, width.toFloat(), height.toFloat())
+        val scale = minOf(width.toFloat() / videoW, height.toFloat() / videoH)
+        val dw = videoW * scale
+        val dh = videoH * scale
+        val left = (width - dw) / 2f
+        val top  = (height - dh) / 2f
+        return RectF(left, top, left + dw, top + dh)
+    }
+
+    private fun mapX(nx: Float, r: RectF = videoRect()) = r.left + nx * r.width()
+    private fun mapY(ny: Float, r: RectF = videoRect()) = r.top  + ny * r.height()
+
     // ─── Drawing ──────────────────────────────────────────────────────────────
 
     override fun onDraw(canvas: Canvas) {
@@ -125,15 +156,16 @@ class SkeletonOverlayView @JvmOverloads constructor(
     private fun drawSkeleton(canvas: Canvas, lmMap: Map<Int, NormalizedLandmark>, good: Boolean) {
         val bp = if (good) bonePaintGood else bonePaintWarn
         val jp = if (good) jointRingGood else jointRingError
+        val vr = videoRect()
 
         for ((a, b) in bones) {
             val la = lmMap[a] ?: continue; val lb = lmMap[b] ?: continue
             if (la.likelihood < 0.4f || lb.likelihood < 0.4f) continue
-            canvas.drawLine(la.x * width, la.y * height, lb.x * width, lb.y * height, bp)
+            canvas.drawLine(mapX(la.x, vr), mapY(la.y, vr), mapX(lb.x, vr), mapY(lb.y, vr), bp)
         }
         for ((type, lm) in lmMap) {
             if (lm.likelihood < 0.4f) continue
-            val px = lm.x * width; val py = lm.y * height
+            val px = mapX(lm.x, vr); val py = mapY(lm.y, vr)
             val r  = if (type in keyJoints) 11f else 6f
             canvas.drawCircle(px, py, r, jp)
             canvas.drawCircle(px, py, r * 0.45f, jointFill)
@@ -144,7 +176,7 @@ class SkeletonOverlayView @JvmOverloads constructor(
         fun label(type: Int, angle: Float, offX: Float = 50f) {
             val lm = lmMap[type] ?: return
             if (lm.likelihood < 0.5f || angle < 1f) return
-            val px = lm.x * width; val py = lm.y * height
+            val px = mapX(lm.x); val py = mapY(lm.y)
 
             // Arc
             val r = 30f
@@ -166,15 +198,17 @@ class SkeletonOverlayView @JvmOverloads constructor(
     }
 
     private fun drawIdealPath(canvas: Canvas) {
-        val ix = (barStats?.idealPathX ?: return) * width
-        canvas.drawLine(ix, 0f, ix, height.toFloat(), idealPaint)
+        val vr = videoRect()
+        val ix = mapX(barStats?.idealPathX ?: return, vr)
+        canvas.drawLine(ix, vr.top, ix, vr.bottom, idealPaint)
     }
 
     private fun drawDeviation(canvas: Canvas) {
         if (barHistory.size < 2) return
-        val idealX = (barStats?.idealPathX ?: return) * width
+        val vr     = videoRect()
+        val idealX = mapX(barStats?.idealPathX ?: return, vr)
         val path   = Path()
-        val pts    = barHistory.map { PointF(it.x * width, it.y * height) }
+        val pts    = barHistory.map { PointF(mapX(it.x, vr), mapY(it.y, vr)) }
         path.moveTo(idealX, pts.first().y)
         pts.forEach { path.lineTo(it.x, it.y) }
         path.lineTo(idealX, pts.last().y)
@@ -184,7 +218,8 @@ class SkeletonOverlayView @JvmOverloads constructor(
 
     private fun drawBarTrail(canvas: Canvas) {
         if (barHistory.size < 2) return
-        val pts = barHistory.map { PointF(it.x * width, it.y * height) }
+        val vr  = videoRect()
+        val pts = barHistory.map { PointF(mapX(it.x, vr), mapY(it.y, vr)) }
         for (i in 1 until pts.size) {
             val alpha = ((i.toFloat() / pts.size) * 220).toInt().coerceIn(30, 220)
             barTrailPaint.color = Color.argb(alpha, 255, 109, 0)

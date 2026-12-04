@@ -52,10 +52,12 @@ class VideoAnalyzer(private val context: Context) {
             while (currentMs <= durationMs) {
                 onProgress?.invoke(currentMs.toFloat() / durationMs.toFloat())
 
-                // Plain null-check avoids the "break/continue in inline lambdas" error
+                // OPTION_CLOSEST returns the frame at (or nearest to) this exact time. The earlier
+                // OPTION_CLOSEST_SYNC only returns keyframes (often 1 per second), which gave many
+                // duplicate frames and a skeleton that didn't match the frame shown on playback.
                 val bitmap = retriever.getFrameAtTime(
                     currentMs * 1000L,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                    MediaMetadataRetriever.OPTION_CLOSEST
                 )
 
                 if (bitmap != null) {

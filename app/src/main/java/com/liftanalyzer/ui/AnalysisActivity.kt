@@ -149,7 +149,11 @@ class AnalysisActivity : AppCompatActivity() {
         binding.frameSeekbar.progress = index
 
         retriever.getFrameAtTime(frame.timestampMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
-            ?.let { binding.videoFrame.setImageBitmap(it) }
+            ?.let {
+                // Tell the overlay the video's pixel size so the skeleton lines up with the letterboxed image
+                binding.skeletonOverlay.setVideoSize(it.width, it.height)
+                binding.videoFrame.setImageBitmap(it)
+            }
 
         binding.skeletonOverlay.setFrame(frame, result.frames.mapNotNull { it.barPosition }, result.barPathStats)
 

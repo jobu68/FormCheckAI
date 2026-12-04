@@ -63,8 +63,14 @@ class VideoExporter(private val context: Context) {
                 Log.e(TAG, "Cannot open source video", e); return@withContext null
             }
 
-            val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()  ?: 720
-            val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 1280
+            val metaW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()  ?: 720
+            val metaH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 1280
+            // Width/height metadata are the *unrotated* size, but the frames we draw come back upright.
+            // Portrait phone videos are stored as landscape + 90°/270° rotation, so swap to match the frames.
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            val swap = rotation == 90 || rotation == 270
+            val rawW = if (swap) metaH else metaW
+            val rawH = if (swap) metaW else metaH
             val encW = (rawW / 2) * 2
             val encH = (rawH / 2) * 2
 
