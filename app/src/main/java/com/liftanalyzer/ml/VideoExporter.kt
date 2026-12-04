@@ -16,6 +16,15 @@ import java.io.FileInputStream
 import java.text.SimpleDateFormat
 import java.util.*
 
+/** Which overlay layers get burned into an exported video. Mirrors the on-screen toggles. */
+data class OverlayOptions(
+    val skeleton: Boolean  = true,
+    val angles: Boolean    = true,
+    val barTrace: Boolean  = true,   // master switch: trail + current dot + bar-path HUD
+    val idealLine: Boolean = true,   // only drawn when barTrace is on
+    val deviation: Boolean = true    // only drawn when barTrace is on
+)
+
 class VideoExporter(private val context: Context) {
 
     companion object {
@@ -28,7 +37,21 @@ class VideoExporter(private val context: Context) {
 
     var onProgress: ((Float) -> Unit)? = null
 
-    suspend fun export(sourceUri: Uri, result: AnalysisResult): Uri? =
+    /** Copies the untouched source video into the gallery (Movies/LiftAnalyzer). */
+    suspend fun saveOriginal(sourceUri: Uri): Uri? = withContext(Dispatchers.IO) {
+        saveToGallery("LiftAnalyzer_original") { out ->
+            val input = context.contentResolver.openInputStream(sourceUri)
+                ?: throw IllegalStateException("Cannot open source video")
+            input.use { it.copyTo(out) }
+        }
+    }
+
+    /** Renders the analysed video with the chosen overlay layers burned in and saves it to the gallery. */
+    suspend fun export(
+        sourceUri: Uri,
+        result: AnalysisResult,
+        options: OverlayOptions = OverlayOptions()
+    ): Uri? =
         withContext(Dispatchers.IO) {
 
             if (result.frames.isEmpty()) return@withContext null
@@ -78,7 +101,7 @@ class VideoExporter(private val context: Context) {
                         MediaMetadataRetriever.OPTION_CLOSEST
                     ) ?: return@forEachIndexed
 
-                    val composited = renderer.render(src, frame, allBarPositions, result.barPathStats, encW, encH)
+                    val composited = renderer.render(src, frame, allBarPositions, result.barPathStats, encW, encH, options)
                     src.recycle()
 
                     val canvas = inputSurface.lockHardwareCanvas()
@@ -145,29 +168,36 @@ class VideoExporter(private val context: Context) {
             retriever.release()
             onProgress?.invoke(0.95f)
 
-            val uri = saveToGallery(tempFile)
+            val uri = saveToGallery("LiftAnalyzer") { out ->
+                FileInputStream(tempFile).use { it.copyTo(out) }
+            }
             tempFile.delete()
             onProgress?.invoke(1f)
             uri
         }
 
-    private fun saveToGallery(file: File): Uri? {
-        val name   = "LiftAnalyzer_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.mp4"
+    /** Inserts a new video into MediaStore and lets [writeTo] fill it. Returns the gallery Uri, or null on failure. */
+    private fun saveToGallery(prefix: String, writeTo: (java.io.OutputStream) -> Unit): Uri? {
+        val name   = "${prefix}_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.mp4"
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, name)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
             put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/LiftAnalyzer")
             put(MediaStore.Video.Media.IS_PENDING, 1)
         }
+        val resolver = context.contentResolver
+        var uri: Uri? = null
         return try {
-            val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-            resolver.openOutputStream(uri)?.use { out -> FileInputStream(file).use { it.copyTo(out) } }
+            uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+            val out = resolver.openOutputStream(uri) ?: throw IllegalStateException("Cannot open gallery output")
+            out.use { writeTo(it) }
             values.clear(); values.put(MediaStore.Video.Media.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
             Log.i(TAG, "Saved: $uri"); uri
         } catch (e: Exception) {
-            Log.e(TAG, "Gallery save failed", e); null
+            Log.e(TAG, "Gallery save failed", e)
+            uri?.let { runCatching { resolver.delete(it, null, null) } }   // don't leave a broken pending entry
+            null
         }
     }
 }
@@ -196,6 +226,10 @@ internal class FrameRenderer(private val w: Int, private val h: Int) {
     private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeWidth = 5f; strokeCap = Paint.Cap.ROUND
     }
+    private val currentDot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFAB40") }
+    private val deviationFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#33FF5252"); style = Paint.Style.FILL
+    }
     private val idealPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#8000BCD4"); style = Paint.Style.STROKE; strokeWidth = 3f
         pathEffect = DashPathEffect(floatArrayOf(16f, 10f), 0f)
@@ -222,7 +256,8 @@ internal class FrameRenderer(private val w: Int, private val h: Int) {
         frame: FrameData,
         barHistory: List<BarPosition>,
         barStats: BarPathStats?,
-        outW: Int, outH: Int
+        outW: Int, outH: Int,
+        options: OverlayOptions = OverlayOptions()
     ): Bitmap {
         val out    = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
@@ -231,16 +266,18 @@ internal class FrameRenderer(private val w: Int, private val h: Int) {
         val lmMap = frame.landmarks.associateBy { it.type }
 
         // Skeleton
-        for ((a, b) in bones) {
-            val la = lmMap[a] ?: continue
-            val lb = lmMap[b] ?: continue
-            if (la.likelihood < 0.4f || lb.likelihood < 0.4f) continue
-            canvas.drawLine(la.x * outW, la.y * outH, lb.x * outW, lb.y * outH, bonePaint)
-        }
-        for ((_, lm) in lmMap) {
-            if (lm.likelihood < 0.4f) continue
-            canvas.drawCircle(lm.x * outW, lm.y * outH, 9f, jointRing)
-            canvas.drawCircle(lm.x * outW, lm.y * outH, 4f, jointFill)
+        if (options.skeleton) {
+            for ((a, b) in bones) {
+                val la = lmMap[a] ?: continue
+                val lb = lmMap[b] ?: continue
+                if (la.likelihood < 0.4f || lb.likelihood < 0.4f) continue
+                canvas.drawLine(la.x * outW, la.y * outH, lb.x * outW, lb.y * outH, bonePaint)
+            }
+            for ((_, lm) in lmMap) {
+                if (lm.likelihood < 0.4f) continue
+                canvas.drawCircle(lm.x * outW, lm.y * outH, 9f, jointRing)
+                canvas.drawCircle(lm.x * outW, lm.y * outH, 4f, jointFill)
+            }
         }
 
         // Angle labels
@@ -252,28 +289,45 @@ internal class FrameRenderer(private val w: Int, private val h: Int) {
             canvas.drawRoundRect(RectF(tx - tw / 2f - 8f, ty - 26f, tx + tw / 2f + 8f, ty + 8f), 6f, 6f, angleTextBg)
             canvas.drawText(t, tx, ty, angleText)
         }
-        angleLabel(25, frame.angles.kneeLeft);  angleLabel(26, frame.angles.kneeRight)
-        angleLabel(23, frame.angles.hipLeft);   angleLabel(24, frame.angles.hipRight)
-        angleLabel(13, frame.angles.elbowLeft); angleLabel(14, frame.angles.elbowRight)
-
-        // Bar path trail
-        val history = barHistory.filter { it.frameIndex <= frame.frameIndex }
-        if (history.size >= 2) {
-            val pts = history.map { PointF(it.x * outW, it.y * outH) }
-            for (i in 1 until pts.size) {
-                val alpha = ((i.toFloat() / pts.size) * 220).toInt().coerceIn(30, 220)
-                barPaint.color = Color.argb(alpha, 255, 109, 0)
-                canvas.drawLine(pts[i-1].x, pts[i-1].y, pts[i].x, pts[i].y, barPaint)
-            }
-            val dp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFAB40") }
-            canvas.drawCircle(pts.last().x, pts.last().y, 10f, dp)
+        if (options.angles) {
+            angleLabel(25, frame.angles.kneeLeft);  angleLabel(26, frame.angles.kneeRight)
+            angleLabel(23, frame.angles.hipLeft);   angleLabel(24, frame.angles.hipRight)
+            angleLabel(13, frame.angles.elbowLeft); angleLabel(14, frame.angles.elbowRight)
         }
 
-        // Ideal path
-        barStats?.let { canvas.drawLine(it.idealPathX * outW, 0f, it.idealPathX * outW, outH.toFloat(), idealPaint) }
+        // Bar path trace (master switch also hides ideal line, deviation shading and the bar HUD)
+        if (options.barTrace) {
+            val history = barHistory.filter { it.frameIndex <= frame.frameIndex }
+            val pts = history.map { PointF(it.x * outW, it.y * outH) }
+
+            // Deviation shading between the trace and the ideal vertical line
+            if (options.deviation && pts.size >= 2 && barStats != null) {
+                val idealX = barStats.idealPathX * outW
+                val shade = Path().apply {
+                    moveTo(idealX, pts.first().y)
+                    pts.forEach { lineTo(it.x, it.y) }
+                    lineTo(idealX, pts.last().y)
+                    close()
+                }
+                canvas.drawPath(shade, deviationFill)
+            }
+
+            if (options.idealLine && barStats != null) {
+                canvas.drawLine(barStats.idealPathX * outW, 0f, barStats.idealPathX * outW, outH.toFloat(), idealPaint)
+            }
+
+            if (pts.size >= 2) {
+                for (i in 1 until pts.size) {
+                    val alpha = ((i.toFloat() / pts.size) * 220).toInt().coerceIn(30, 220)
+                    barPaint.color = Color.argb(alpha, 255, 109, 0)
+                    canvas.drawLine(pts[i-1].x, pts[i-1].y, pts[i].x, pts[i].y, barPaint)
+                }
+                canvas.drawCircle(pts.last().x, pts.last().y, 10f, currentDot)
+            }
+        }
 
         // HUD
-        barStats?.let { bp ->
+        barStats?.takeIf { options.barTrace }?.let { bp ->
             canvas.drawRoundRect(RectF(12f, 12f, 210f, 108f), 10f, 10f, hudBg)
             hudTxt.color = Color.parseColor("#FF6D00"); canvas.drawText("BAR PATH", 22f, 36f, hudTxt)
             hudTxt.color = Color.WHITE; hudTxt.textSize = 19f

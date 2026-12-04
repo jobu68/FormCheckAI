@@ -12,6 +12,7 @@ import androidx.lifecycle.lifecycleScope
 import com.liftanalyzer.coaching.ClaudeCoach
 import com.liftanalyzer.databinding.ActivityAnalysisBinding
 import com.liftanalyzer.ml.VideoAnalyzer
+import com.liftanalyzer.ml.OverlayOptions
 import com.liftanalyzer.ml.VideoExporter
 import com.liftanalyzer.models.*
 import kotlinx.coroutines.*
@@ -93,7 +94,8 @@ class AnalysisActivity : AppCompatActivity() {
         showLoading(false)
         binding.playbackSection.visibility = View.VISIBLE
         binding.resultsSection.visibility  = View.VISIBLE
-        binding.exportButton.isEnabled     = true
+        binding.exportButton.isEnabled       = true
+        binding.saveOriginalButton.isEnabled = true
 
         setupSeekbar(result)
         setupPlaybackControls(result)
@@ -218,12 +220,26 @@ class AnalysisActivity : AppCompatActivity() {
 
     // ─── Export ───────────────────────────────────────────────────────────────
 
+    /** The overlay layers currently switched on in the UI — the exported video matches what you see. */
+    private fun currentOverlayOptions() = OverlayOptions(
+        skeleton  = true,
+        angles    = binding.toggleAngles.isChecked,
+        barTrace  = binding.traceSwitch.isChecked,
+        idealLine = binding.toggleIdealPath.isChecked,
+        deviation = binding.toggleDeviation.isChecked
+    )
+
     private fun setupExportButton() {
         binding.exportButton.isEnabled = false
+        binding.saveOriginalButton.isEnabled = false
+
+        // Save video with overlay (respects the trace on/off switch and other toggles)
         binding.exportButton.setOnClickListener {
             val result = analysisResult ?: return@setOnClickListener
             stopPlayback()
-            binding.exportButton.isEnabled = false
+            val options = currentOverlayOptions()
+            setSaveButtonsEnabled(false)
+            binding.exportProgressBar.progress = 0
             binding.exportProgressBar.visibility = View.VISIBLE
 
             exporter.onProgress = { p ->
@@ -234,21 +250,44 @@ class AnalysisActivity : AppCompatActivity() {
             }
 
             lifecycleScope.launch {
-                val uri = exporter.export(videoUri, result)
+                val uri = exporter.export(videoUri, result, options)
                 runOnUiThread {
                     binding.exportProgressBar.visibility = View.GONE
-                    binding.exportButton.isEnabled = true
+                    setSaveButtonsEnabled(true)
                     if (uri != null) {
-                        binding.exportButton.text = "✓ Saved to Gallery"
-                        binding.exportButton.setBackgroundColor(Color.parseColor("#00C853"))
+                        binding.exportButton.text = "✓ Saved — tap to save again"
                         Toast.makeText(this@AnalysisActivity, "Saved to Movies/LiftAnalyzer", Toast.LENGTH_LONG).show()
                     } else {
-                        binding.exportButton.text = "💾 Save to Gallery"
+                        binding.exportButton.text = "💾 Save Video with Overlay"
                         Toast.makeText(this@AnalysisActivity, "Export failed — check storage permission", Toast.LENGTH_LONG).show()
                     }
                 }
             }
         }
+
+        // Save the untouched original video
+        binding.saveOriginalButton.setOnClickListener {
+            setSaveButtonsEnabled(false)
+            binding.saveOriginalButton.text = "Saving…"
+            lifecycleScope.launch {
+                val uri = exporter.saveOriginal(videoUri)
+                runOnUiThread {
+                    setSaveButtonsEnabled(true)
+                    if (uri != null) {
+                        binding.saveOriginalButton.text = "✓ Original saved — tap to save again"
+                        Toast.makeText(this@AnalysisActivity, "Original saved to Movies/LiftAnalyzer", Toast.LENGTH_LONG).show()
+                    } else {
+                        binding.saveOriginalButton.text = "📁 Save Original Video (no overlay)"
+                        Toast.makeText(this@AnalysisActivity, "Save failed — check storage permission", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun setSaveButtonsEnabled(enabled: Boolean) {
+        binding.exportButton.isEnabled = enabled
+        binding.saveOriginalButton.isEnabled = enabled
     }
 
     // ─── Claude coaching tip ──────────────────────────────────────────────────
@@ -290,15 +329,21 @@ class AnalysisActivity : AppCompatActivity() {
     // ─── Overlay toggles ──────────────────────────────────────────────────────
 
     private fun setupOverlayToggles() {
-        fun update() = binding.skeletonOverlay.setOptions(
-            idealPath = binding.toggleIdealPath.isChecked,
-            angles    = binding.toggleAngles.isChecked,
-            barPath   = binding.toggleBarPath.isChecked,
-            deviation = binding.toggleDeviation.isChecked
-        )
+        fun update() {
+            val traceOn = binding.traceSwitch.isChecked
+            // Ideal line and deviation shading are part of the trace, so grey them out when it's off
+            binding.toggleIdealPath.isEnabled = traceOn
+            binding.toggleDeviation.isEnabled = traceOn
+            binding.skeletonOverlay.setOptions(
+                idealPath = binding.toggleIdealPath.isChecked,
+                angles    = binding.toggleAngles.isChecked,
+                barPath   = traceOn,
+                deviation = binding.toggleDeviation.isChecked
+            )
+        }
+        binding.traceSwitch.setOnCheckedChangeListener      { _, _ -> update() }
         binding.toggleIdealPath.setOnCheckedChangeListener  { _, _ -> update() }
         binding.toggleAngles.setOnCheckedChangeListener     { _, _ -> update() }
-        binding.toggleBarPath.setOnCheckedChangeListener    { _, _ -> update() }
         binding.toggleDeviation.setOnCheckedChangeListener  { _, _ -> update() }
     }
 

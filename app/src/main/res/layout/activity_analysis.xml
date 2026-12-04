@@ -284,6 +284,33 @@
 
                 </LinearLayout>
 
+                <!-- Bar path trace master switch -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:background="@color/bg_dark2"
+                    android:paddingHorizontal="16dp"
+                    android:paddingVertical="6dp">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="🟠 Bar path trace"
+                        android:textSize="15sp"
+                        android:textStyle="bold"
+                        android:textColor="@color/white" />
+
+                    <com.google.android.material.switchmaterial.SwitchMaterial
+                        android:id="@+id/traceSwitch"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:checked="true" />
+
+                </LinearLayout>
+
                 <!-- Overlay toggles -->
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -297,15 +324,6 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="Angles"
-                        android:checked="true"
-                        style="@style/Widget.MaterialComponents.Chip.Filter"
-                        android:layout_marginEnd="6dp" />
-
-                    <com.google.android.material.chip.Chip
-                        android:id="@+id/toggleBarPath"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="Bar Path"
                         android:checked="true"
                         style="@style/Widget.MaterialComponents.Chip.Filter"
                         android:layout_marginEnd="6dp" />
@@ -407,11 +425,23 @@
                         android:id="@+id/exportButton"
                         android:layout_width="match_parent"
                         android:layout_height="52dp"
-                        android:text="💾 Save to Gallery"
+                        android:text="💾 Save Video with Overlay"
                         android:textSize="16sp"
                         android:textStyle="bold"
                         android:textColor="@color/white"
                         android:backgroundTint="@color/accent_green"
+                        android:enabled="false"
+                        app:cornerRadius="10dp" />
+
+                    <Button
+                        android:id="@+id/saveOriginalButton"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="48dp"
+                        android:layout_marginTop="8dp"
+                        android:text="📁 Save Original Video (no overlay)"
+                        android:textSize="14sp"
+                        android:textColor="@color/white"
                         android:enabled="false"
                         app:cornerRadius="10dp" />
 
@@ -428,7 +458,7 @@
                     <TextView
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="Saves annotated video (skeleton + bar path) to Movies/LiftAnalyzer"
+                        android:text="The overlay video matches your toggles above (bar trace on/off, angles, ideal line, deviation). Saved to Movies/LiftAnalyzer"
                         android:textSize="11sp"
                         android:textColor="@color/text_secondary"
                         android:gravity="center"
