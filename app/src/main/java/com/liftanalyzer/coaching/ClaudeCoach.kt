@@ -25,7 +25,8 @@ class ClaudeCoach {
     companion object {
         private const val TAG = "ClaudeCoach"
         private const val API_URL = "https://api.anthropic.com/v1/messages"
-        private const val MODEL   = "claude-sonnet-4-20250514"
+        // Current Claude model. Use "claude-haiku-5-5" instead for faster, cheaper coaching tips.
+        private const val MODEL   = "claude-sonnet-5-5"
     }
 
     private val client = OkHttpClient.Builder()

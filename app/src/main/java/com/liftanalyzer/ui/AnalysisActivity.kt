@@ -1,9 +1,11 @@
 package com.liftanalyzer.ui
 
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.View
 import android.widget.SeekBar
 import android.widget.Toast
@@ -16,6 +18,8 @@ import com.liftanalyzer.ml.OverlayOptions
 import com.liftanalyzer.ml.VideoExporter
 import com.liftanalyzer.models.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class AnalysisActivity : AppCompatActivity() {
 
@@ -37,7 +41,12 @@ class AnalysisActivity : AppCompatActivity() {
     private val baseDelayMs   = 66L
     private val frameDelayMs  get() = (baseDelayMs / playbackSpeed.coerceAtLeast(0.05f)).toLong()
 
+    // MediaMetadataRetriever is not thread-safe, and decoding a frame takes tens of ms, so every
+    // use goes through this lock and runs on Dispatchers.IO — never on the main thread.
     private val retriever = MediaMetadataRetriever()
+    private val retrieverLock = Mutex()
+    private var frameJob: Job? = null            // latest scrub / step request (older ones get cancelled)
+    private var barPositions: List<BarPosition> = emptyList()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -73,7 +82,9 @@ class AnalysisActivity : AppCompatActivity() {
             try {
                 val result = analyzer.analyzeVideo(videoUri, liftType)
                 analysisResult = result
-                retriever.setDataSource(this@AnalysisActivity, videoUri)
+                withContext(Dispatchers.IO) {
+                    retrieverLock.withLock { retriever.setDataSource(this@AnalysisActivity, videoUri) }
+                }
                 runOnUiThread { onAnalysisComplete(result) }
 
                 // Fetch Claude coaching report in background
@@ -96,6 +107,7 @@ class AnalysisActivity : AppCompatActivity() {
         binding.resultsSection.visibility  = View.VISIBLE
         binding.exportButton.isEnabled       = true
         binding.saveOriginalButton.isEnabled = true
+        barPositions = result.frames.mapNotNull { it.barPosition }   // computed once, not per frame
 
         setupSeekbar(result)
         setupPlaybackControls(result)
@@ -126,14 +138,27 @@ class AnalysisActivity : AppCompatActivity() {
     private fun startPlayback(result: AnalysisResult) {
         isPlaying = true
         binding.playPauseButton.text = "⏸"
+        frameJob?.cancel()
         playbackJob = lifecycleScope.launch {
+            var prefetched: Deferred<Bitmap?>? = null
             for (i in currentFrameIndex until result.frames.size) {
                 if (!isPlaying) break
-                withContext(Dispatchers.Main) { showFrame(i, result) }
-                delay(frameDelayMs)
+                val started = SystemClock.elapsedRealtime()
+
+                // Use the frame we started decoding during the last delay, or decode it now
+                val bitmap = prefetched?.await() ?: fetchBitmap(result.frames[i].timestampMs)
+                applyFrame(i, result, bitmap)
+
+                // Start decoding the next frame in the background while we wait
+                prefetched = if (i + 1 < result.frames.size)
+                    async { fetchBitmap(result.frames[i + 1].timestampMs) } else null
+
+                // Subtract time spent decoding so playback speed stays accurate
+                val spent = SystemClock.elapsedRealtime() - started
+                delay((frameDelayMs - spent).coerceAtLeast(0L))
             }
             isPlaying = false
-            withContext(Dispatchers.Main) { binding.playPauseButton.text = "▶" }
+            binding.playPauseButton.text = "▶"
         }
     }
 
@@ -142,20 +167,40 @@ class AnalysisActivity : AppCompatActivity() {
         binding.playPauseButton.text = "▶"
     }
 
+    /** Decode one video frame off the main thread. Returns null if it can't be read. */
+    private suspend fun fetchBitmap(timestampMs: Long): Bitmap? = withContext(Dispatchers.IO) {
+        try {
+            retrieverLock.withLock {
+                retriever.getFrameAtTime(timestampMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+            }
+        } catch (e: Exception) { null }
+    }
+
+    /** Show a single frame (scrubbing / stepping). Cancels any earlier pending request so fast scrubbing stays responsive. */
     private fun showFrame(index: Int, result: AnalysisResult) {
+        if (index < 0 || index >= result.frames.size) return
+        currentFrameIndex = index
+        frameJob?.cancel()
+        frameJob = lifecycleScope.launch {
+            val bitmap = fetchBitmap(result.frames[index].timestampMs)
+            applyFrame(index, result, bitmap)
+        }
+    }
+
+    /** Update image, skeleton and text together, once the bitmap is ready (runs on the main thread). */
+    private fun applyFrame(index: Int, result: AnalysisResult, bitmap: Bitmap?) {
         if (index < 0 || index >= result.frames.size) return
         val frame = result.frames[index]
         currentFrameIndex = index
         binding.frameSeekbar.progress = index
 
-        retriever.getFrameAtTime(frame.timestampMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
-            ?.let {
-                // Tell the overlay the video's pixel size so the skeleton lines up with the letterboxed image
-                binding.skeletonOverlay.setVideoSize(it.width, it.height)
-                binding.videoFrame.setImageBitmap(it)
-            }
+        bitmap?.let {
+            // Tell the overlay the video's pixel size so the skeleton lines up with the letterboxed image
+            binding.skeletonOverlay.setVideoSize(it.width, it.height)
+            binding.videoFrame.setImageBitmap(it)
+        }
 
-        binding.skeletonOverlay.setFrame(frame, result.frames.mapNotNull { it.barPosition }, result.barPathStats)
+        binding.skeletonOverlay.setFrame(frame, barPositions, result.barPathStats)
 
         val t = frame.timestampMs / 1000f
         val speedTag = if (isSlowMo) " · ${String.format("%.2f", playbackSpeed)}x" else ""
@@ -359,7 +404,11 @@ class AnalysisActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         playbackJob?.cancel()
+        frameJob?.cancel()
         analyzer.release()
-        try { retriever.release() } catch (_: Exception) {}
+        // Release under the lock, off the main thread, so we never free the retriever mid-decode
+        CoroutineScope(Dispatchers.IO).launch {
+            retrieverLock.withLock { runCatching { retriever.release() } }
+        }
     }
 }
